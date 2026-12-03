@@ -1,0 +1,94 @@
+name: Verify ast-grep issue 3135
+on:
+  push:
+    branches: [verify/issue-3135]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e0385f8dfabbd53dd15c82f0ea509f0b40a31f0e
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: git rev-parse HEAD
+      - run: cargo check --locked
+      - run: cargo build --locked -p ast-grep
+      - run: cargo test --workspace --all-features --locked
+  lint-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e0385f8dfabbd53dd15c82f0ea509f0b40a31f0e
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: git rev-parse HEAD
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --all-features --workspace --release --locked -- -D clippy::all
+      - run: cargo build --release --locked -p ast-grep
+      - name: Verify search, rewrite, configured scan, and LSP
+        run: |
+          timeout 30s python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import os
+          import select
+          import subprocess
+          import tempfile
+          
+          cli = Path("target/release/ast-grep").resolve()
+          with tempfile.TemporaryDirectory(prefix="ast-grep-smoke-") as directory:
+              root = Path(directory)
+              (root / "src").mkdir()
+              (root / "rules").mkdir()
+              (root / "src" / "match.js").write_text('console.log("hello world");\n')
+              (root / "src" / "rewrite.js").write_text("var x = 5;\n")
+              (root / "sgconfig.yml").write_text("ruleDirs:\n- rules\n")
+              (root / "rules" / "no-var.yml").write_text(
+                  "id: no-var\nlanguage: JavaScript\nseverity: error\n"
+                  "message: Use let or const instead of var\n"
+                  "rule:\n  pattern: var $VAR = $VALUE\n"
+              )
+              def run(*args):
+                  return subprocess.run([cli, *args], cwd=root, capture_output=True, text=True, timeout=15)
+              search = run("run", "-p", "console.log($MSG)", "-l", "js", "src/match.js")
+              assert search.returncode == 0 and "hello world" in search.stdout, search
+              rewrite = run("run", "-p", "var $VAR = $VALUE", "-r", "let $VAR = $VALUE", "-l", "js", "src/rewrite.js")
+              assert rewrite.returncode == 0 and "let x = 5" in rewrite.stdout, rewrite
+              scan = run("scan", "--json=compact", "src/")
+              assert scan.returncode != 0, scan
+              assert [item["ruleId"] for item in json.loads(scan.stdout)] == ["no-var"], scan
+              proc = subprocess.Popen([cli, "lsp"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              try:
+                  initialize = json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":None,"rootUri":root.as_uri(),"capabilities":{}}}).encode()
+                  proc.stdin.write(f"Content-Length: {len(initialize)}\r\n\r\n".encode() + initialize)
+                  proc.stdin.flush()
+                  response = b""
+                  while b'"capabilities"' not in response:
+                      assert select.select([proc.stdout], [], [], 10)[0], "LSP initialize response timed out"
+                      chunk = os.read(proc.stdout.fileno(), 65536)
+                      assert chunk, "LSP stopped before responding"
+                      response += chunk
+                  proc.stdin.close()
+                  assert proc.wait(timeout=10) == 0
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+          print("Search, rewrite, configured scan, and LSP startup passed.")
+          PY
